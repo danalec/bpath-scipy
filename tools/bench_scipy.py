@@ -246,17 +246,48 @@ def main() -> int:
         "O(K*k) RAM vs dense",
     )
 
-    # 10. Streaming constant-RAM graph_diameter (2 500-node grid, chunk_size=128)
+    # 10. Exact graph_diameter: streaming (method='exact') vs iFUB (method='ifub')
     t_sp_diam = bench_median_ms(lambda: float(np.max(csg.dijkstra(diam_2k))), batch_reps)
-    t_bp_diam = bench_median_ms(
-        lambda: bpath_scipy.graph_diameter(diam_2k, chunk_size=128, workers=args.workers),
+    t_bp_diam_stream = bench_median_ms(
+        lambda: bpath_scipy.graph_diameter(
+            diam_2k, method="exact", chunk_size=128, workers=args.workers
+        ),
+        args.reps,
+    )
+    t_bp_diam_ifub = bench_median_ms(
+        lambda: bpath_scipy.graph_diameter(
+            diam_2k, directed=False, method="ifub", workers=args.workers
+        ),
+        args.reps * 2,
+    )
+    record(
+        f"Exact graph_diameter streaming (2.5k, {args.workers}T)",
+        t_sp_diam,
+        t_bp_diam_stream,
+        "constant O(chunk*N) RAM",
+    )
+    record(
+        f"Exact graph_diameter iFUB (2.5k, {args.workers}T)",
+        t_sp_diam,
+        t_bp_diam_ifub,
+        "triangle-inequality fringe prune",
+    )
+
+    # 10b. Sublinear 16x16 OD cost matrix on 500k grid (BPATH_STOP_ALL_TARGETS vs SciPy 16-src)
+    od_orig16 = np.linspace(10_000, 490_000, 16, dtype=np.int32)
+    od_dest16 = np.minimum(od_orig16 + 25, 499_999)
+    t_sp_od = bench_median_ms(
+        lambda: csg.dijkstra(grid_int, indices=od_orig16)[:, od_dest16], batch_reps
+    )
+    t_bp_od = bench_median_ms(
+        lambda: bpath_scipy.od_cost_matrix(bg_int, od_orig16, od_dest16, workers=args.workers),
         args.reps,
     )
     record(
-        f"Exact graph_diameter (2.5k grid, {args.workers}T)",
-        t_sp_diam,
-        t_bp_diam,
-        "constant O(chunk*N) RAM",
+        f"16x16 OD cost matrix (500k grid, {args.workers}T)",
+        t_sp_od,
+        t_bp_od,
+        "BPATH_STOP_ALL_TARGETS",
     )
 
     # 11. Zero-preprocessing generational P2P & Bidirectional P2P (500k grid)
@@ -288,15 +319,26 @@ def main() -> int:
     record("Full-diagonal P2P ALT(16) (500k grid)", t_sp, t_alt, "vs SciPy SSSP")
     record("Full-diagonal P2P Bi-ALT(16) (500k grid)", t_sp, t_bialt, "symmetric Bi-ALT")
 
-    # 13. Half-RAM 8 B/arc float32 compact mode
-    _ = bg_f64.compact
+    # 13. Half-RAM 8 B/arc float32 compact mode (direct from_compact + 16-src batch)
+    bg_cmp = bpath_scipy.BPathCSGraph.from_compact(grid_f64)
     t_sp = bench_median_ms(lambda: csg.dijkstra(grid_f64, indices=0), args.reps)
     t_cmp = bench_median_ms(
-        lambda: bpath_scipy.compact_dijkstra(bg_f64, 0, workspace=cws), args.reps
+        lambda: bpath_scipy.compact_dijkstra(bg_cmp, 0, workspace=cws), args.reps
     )
-    record("Compact f32 8 B/arc SSSP (500k grid)", t_sp, t_cmp, "-47% CSR RAM")
+    record("Compact f32 8 B/arc SSSP (500k grid)", t_sp, t_cmp, "zero f64 CSR, -50% RAM")
 
-    # 14. Optional scikit-learn Isomap benchmark when scikit-learn is installed
+    t_sp_c16 = bench_median_ms(lambda: csg.dijkstra(grid_f64, indices=batch16), batch_reps)
+    t_cmp_16 = bench_median_ms(
+        lambda: bpath_scipy.compact_dijkstra(bg_cmp, batch16, workers=args.workers), batch_reps
+    )
+    record(
+        f"Compact f32 16-source batch (500k, {args.workers}T)",
+        t_sp_c16,
+        t_cmp_16,
+        "8 B/arc multi-core",
+    )
+
+    # 14. Optional scikit-learn Isomap & sublinear LandmarkIsomap benchmark
     try:
         from sklearn.datasets import make_swiss_roll
         from sklearn.manifold import Isomap
@@ -314,11 +356,23 @@ def main() -> int:
                 return Isomap(n_neighbors=10, n_components=2).fit_transform(x_roll)
 
         t_sk_bp = bench_median_ms(_iso_bpath, batch_reps)
+        t_liso = bench_median_ms(
+            lambda: bpath_scipy.LandmarkIsomap(
+                n_neighbors=10, n_components=2, n_landmarks=48, workers=args.workers
+            ).fit_transform(x_roll),
+            args.reps,
+        )
         record(
             f"scikit-learn Isomap (2k Swiss Roll, {args.workers}T)",
             t_sk_orig,
             t_sk_bp,
             "zero-config use_bpath()",
+        )
+        record(
+            f"LandmarkIsomap(48) (2k Swiss Roll, {args.workers}T)",
+            t_sk_orig,
+            t_liso,
+            "O(N*L) sublinear MDS",
         )
 
     payload = {

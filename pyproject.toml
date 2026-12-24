@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bpath-scipy"
-version = "0.2.0"
-description = "Drop-in accelerated scipy.sparse.csgraph.{dijkstra, shortest_path, johnson} & scikit-learn Isomap backend powered by bpath (Dial2 + IEEE-754 Radix16 + runtime SIMD + C99 work-stealing batch + k-NN CSR + FIFO/turn routing)"
+version = "0.3.0"
+description = "Drop-in accelerated scipy.sparse.csgraph.{dijkstra, shortest_path, johnson, bellman_ford, floyd_warshall} & scikit-learn manifold/OT suite powered by bpath (Dial2 + IEEE-754 Radix16 + runtime SIMD + C99 work-stealing + iFUB diameter + Brandes + LandmarkIsomap + Semi-Discrete OT)"
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
@@ -22,6 +22,11 @@ keywords = [
     "astar",
     "alt",
     "johnson",
+    "bellman-ford",
+    "floyd-warshall",
+    "betweenness-centrality",
+    "optimal-transport",
+    "power-diagram",
     "isomap",
     "scikit-learn",
     "sparse-matrix",
@@ -60,6 +65,9 @@ package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+bpath_scipy = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,4 +1,4 @@
-"""SciPy csgraph validation, CSR ingestion, and weakref-backed graph cache."""
+"""SciPy csgraph validation, CSR ingestion, direct f32 compact mode, and graph cache."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from scipy.sparse.csgraph import csgraph_from_dense, csgraph_from_masked
 _MAX_CACHE_ENTRIES = 16
 _CACHE_LOCK = threading.Lock()
 _GRAPH_CACHE: OrderedDict[tuple, tuple[weakref.ref, _CompiledGraph]] = OrderedDict()
+_CONVERT_HOOKS: list = []
 
 
 @dataclass
@@ -56,6 +57,7 @@ def _normalize_to_csr(
     *,
     directed: bool,
     unweighted: bool,
+    preserve_f32: bool = False,
 ) -> tuple[sp.csr_matrix | sp.csr_array, bool]:
     if sp.issparse(csgraph):
         if csgraph.ndim != 2 or csgraph.shape[0] != csgraph.shape[1]:
@@ -70,9 +72,12 @@ def _normalize_to_csr(
         if not all_finite:
             n = int(csr.shape[0])
             coo = csr.tocoo(copy=False)
-            data_f64 = np.asarray(coo.data, dtype=np.float64)
-            keep = np.isfinite(data_f64)
-            kept_data = data_f64[keep]
+            out_dtype = (
+                np.float32 if (preserve_f32 and coo.data.dtype == np.float32) else np.float64
+            )
+            data_flt = np.asarray(coo.data, dtype=out_dtype)
+            keep = np.isfinite(data_flt)
+            kept_data = data_flt[keep]
             csr = sp.csr_array((kept_data, (coo.row[keep], coo.col[keep])), shape=(n, n))
             has_neg = (
                 False if unweighted else bool(kept_data.size > 0 and float(kept_data.min()) < 0.0)
@@ -93,6 +98,15 @@ def _normalize_to_csr(
 
     _, has_neg = _check_finite_and_negative(csr.data, unweighted=unweighted)
     return csr, has_neg
+
+
+def _transpose_csr(csr: sp.csr_matrix | sp.csr_array) -> sp.csr_matrix | sp.csr_array:
+    """Return canonical CSR of the transposed directed graph ``G^T`` in ``O(n + m)``."""
+    t_csr = csr.transpose().tocsr(copy=False)
+    if not t_csr.has_canonical_format:
+        t_csr = t_csr.copy()
+        t_csr.sum_duplicates()
+    return t_csr
 
 
 def _is_symmetric_csr(csr: sp.csr_matrix | sp.csr_array, *, unweighted: bool) -> bool:
@@ -125,17 +139,58 @@ def _build_bpath_csr(
         else np.ascontiguousarray(csr.data, dtype=np.float64)
     )
     if directed or _is_symmetric_csr(csr, unweighted=unweighted):
-        return bpath_py.CsrGraph.from_csr(
+        g = bpath_py.CsrGraph.from_csr(
             n,
             np.ascontiguousarray(csr.indptr),
             np.ascontiguousarray(csr.indices),
             weights,
         )
+    else:
+        # Asymmetric undirected CSR: parallel forward/reverse arcs preserve min(G[i, j], G[j, i]).
+        rows = np.repeat(np.arange(n, dtype=np.uint32), np.diff(csr.indptr))
+        cols = np.ascontiguousarray(csr.indices, dtype=np.uint32)
+        g = bpath_py.CsrGraph.from_edges(n, rows, cols, weights, directed=False)
 
-    # Asymmetric undirected CSR: parallel forward/reverse arcs preserve min(G[i, j], G[j, i]).
+    # Flush current thread's cached workspace graph slot to prevent ABA heap-address reuse
+    # when a prior CsrGraph of identical (n, m) was freed at the same malloc address.
+    for hook in _CONVERT_HOOKS:
+        hook()
+    return g
+
+
+def _build_bpath_compact(
+    csr: sp.csr_matrix | sp.csr_array,
+    *,
+    directed: bool,
+    unweighted: bool,
+) -> bpath_py.CompactGraph:
+    """Build an ``8 B/arc`` ``CompactGraph`` directly in ``float32`` with zero ``float64`` copy."""
+    n = int(csr.shape[0])
+    nnz = int(csr.nnz)
+    if n == 0 or nnz == 0:
+        return bpath_py.CompactGraph.from_csr(
+            n,
+            np.zeros(n + 1, dtype=np.uint32),
+            np.empty(0, dtype=np.uint32),
+            np.empty(0, dtype=np.float32),
+        )
+
+    weights_f32 = (
+        np.ones(nnz, dtype=np.float32)
+        if unweighted
+        else np.ascontiguousarray(csr.data, dtype=np.float32)
+    )
+    if directed or _is_symmetric_csr(csr, unweighted=unweighted):
+        return bpath_py.CompactGraph.from_csr(
+            n,
+            np.ascontiguousarray(csr.indptr),
+            np.ascontiguousarray(csr.indices),
+            weights_f32,
+        )
+
     rows = np.repeat(np.arange(n, dtype=np.uint32), np.diff(csr.indptr))
     cols = np.ascontiguousarray(csr.indices, dtype=np.uint32)
-    return bpath_py.CsrGraph.from_edges(n, rows, cols, weights, directed=False)
+    return bpath_py.CompactGraph.from_edges(n, rows, cols, weights_f32, directed=False)
 
 
 class BPathCSGraph:
@@ -147,20 +202,43 @@ class BPathCSGraph:
         *,
         directed: bool = True,
         unweighted: bool = False,
+        compact_only: bool = False,
     ) -> None:
-        csr, has_negative = _normalize_to_csr(csgraph, directed=directed, unweighted=unweighted)
+        csr, has_negative = _normalize_to_csr(
+            csgraph,
+            directed=directed,
+            unweighted=unweighted,
+            preserve_f32=bool(compact_only),
+        )
         if has_negative:
             raise ValueError(
-                "BPathCSGraph requires non-negative edge weights (use dijkstra() "
-                "for automatic SciPy fallback on negative weights)"
+                "BPathCSGraph requires non-negative edge weights (use dijkstra() / johnson() "
+                "for negative-weight graphs)"
             )
         self._csr_source = csr
         self._directed = bool(directed)
         self._unweighted = bool(unweighted)
         self._num_nodes = int(csr.shape[0])
-        self._graph = _build_bpath_csr(csr, directed=directed, unweighted=unweighted)
         self._bi_graph: bpath_py.BiCsrGraph | None = None
-        self._compact_graph: bpath_py.CompactGraph | None = None
+        if compact_only:
+            self._graph: bpath_py.CsrGraph | None = None
+            self._compact_graph: bpath_py.CompactGraph | None = _build_bpath_compact(
+                csr, directed=directed, unweighted=unweighted
+            )
+        else:
+            self._graph = _build_bpath_csr(csr, directed=directed, unweighted=unweighted)
+            self._compact_graph = None
+
+    @classmethod
+    def from_compact(
+        cls,
+        csgraph,
+        *,
+        directed: bool = True,
+        unweighted: bool = False,
+    ) -> BPathCSGraph:
+        """Construct an ``8 B/arc`` ``float32`` compact graph with zero ``float64`` CSR overhead."""
+        return cls(csgraph, directed=directed, unweighted=unweighted, compact_only=True)
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -172,7 +250,10 @@ class BPathCSGraph:
 
     @property
     def num_arcs(self) -> int:
-        return self._graph.num_arcs
+        if self._graph is not None:
+            return self._graph.num_arcs
+        assert self._compact_graph is not None
+        return self._compact_graph.num_arcs
 
     @property
     def directed(self) -> bool:
@@ -183,19 +264,33 @@ class BPathCSGraph:
         return self._unweighted
 
     @property
+    def is_compact_only(self) -> bool:
+        return self._graph is None and self._compact_graph is not None
+
+    @property
+    def compact_memory_bytes(self) -> int:
+        return self.compact.memory_bytes
+
+    @property
     def raw(self) -> bpath_py.CsrGraph:
+        if self._graph is None:
+            self._graph = _build_bpath_csr(
+                self._csr_source, directed=self._directed, unweighted=self._unweighted
+            )
         return self._graph
 
     @property
     def bidirectional(self) -> bpath_py.BiCsrGraph:
         if self._bi_graph is None:
-            self._bi_graph = self._graph.to_bidirectional()
+            self._bi_graph = self.raw.to_bidirectional()
         return self._bi_graph
 
     @property
     def compact(self) -> bpath_py.CompactGraph:
         if self._compact_graph is None:
-            self._compact_graph = self._graph.to_compact()
+            self._compact_graph = _build_bpath_compact(
+                self._csr_source, directed=self._directed, unweighted=self._unweighted
+            )
         return self._compact_graph
 
     def build_landmarks(

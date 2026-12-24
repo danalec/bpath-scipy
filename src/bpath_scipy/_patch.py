@@ -1,4 +1,4 @@
-"""Thread-safe monkey-patching for scipy.sparse.csgraph and scikit-learn consumers."""
+"""Thread-safe monkey-patching for scipy.sparse.csgraph and scientific Python consumers."""
 
 from __future__ import annotations
 
@@ -10,25 +10,31 @@ import scipy.sparse.csgraph as _csg
 from scipy.sparse.csgraph import _shortest_path as _scipy_sp
 
 from ._solver import (
+    _ORIG_SCIPY_BELLMAN_FORD,
     _ORIG_SCIPY_DIJKSTRA,
+    _ORIG_SCIPY_FLOYD_WARSHALL,
     _ORIG_SCIPY_JOHNSON,
     _ORIG_SCIPY_SHORTEST_PATH,
 )
+from ._solver import bellman_ford as _bpath_bellman_ford
 from ._solver import dijkstra as _bpath_dijkstra
+from ._solver import floyd_warshall as _bpath_floyd_warshall
 from ._solver import johnson as _bpath_johnson
 from ._solver import shortest_path as _bpath_shortest_path
 
 _LOCK = threading.RLock()
 _PATCH_STACK: list[tuple[int, bool]] = []
 
-# Modules that do `from scipy.sparse.csgraph import shortest_path / dijkstra` by value.
+# Modules that do `from scipy.sparse.csgraph import shortest_path / dijkstra / ...` by value.
 _CONSUMER_MODULES = (
     "sklearn.manifold._isomap",
     "sklearn.utils.graph",
+    "scanpy.tools._dpt",
+    "scanpy.neighbors",
 )
 
 
-def _sync_consumers(d_fn, sp_fn, j_fn) -> None:
+def _sync_consumers(d_fn, sp_fn, j_fn, bf_fn, fw_fn) -> None:
     for mod_name in _CONSUMER_MODULES:
         mod = sys.modules.get(mod_name)
         if mod is None:
@@ -39,6 +45,10 @@ def _sync_consumers(d_fn, sp_fn, j_fn) -> None:
             mod.shortest_path = sp_fn  # type: ignore[attr-defined]
         if hasattr(mod, "johnson"):
             mod.johnson = j_fn  # type: ignore[attr-defined]
+        if hasattr(mod, "bellman_ford"):
+            mod.bellman_ford = bf_fn  # type: ignore[attr-defined]
+        if hasattr(mod, "floyd_warshall"):
+            mod.floyd_warshall = fw_fn  # type: ignore[attr-defined]
 
 
 def _apply_wrappers(workers: int, cache: bool) -> None:
@@ -101,15 +111,50 @@ def _apply_wrappers(workers: int, cache: bool) -> None:
             cache=cache,
         )
 
-    _wrapped_dijkstra.__name__ = "dijkstra"
-    _wrapped_dijkstra.__qualname__ = "dijkstra"
-    _wrapped_dijkstra.__doc__ = _ORIG_SCIPY_DIJKSTRA.__doc__
-    _wrapped_shortest_path.__name__ = "shortest_path"
-    _wrapped_shortest_path.__qualname__ = "shortest_path"
-    _wrapped_shortest_path.__doc__ = _ORIG_SCIPY_SHORTEST_PATH.__doc__
-    _wrapped_johnson.__name__ = "johnson"
-    _wrapped_johnson.__qualname__ = "johnson"
-    _wrapped_johnson.__doc__ = _ORIG_SCIPY_JOHNSON.__doc__
+    def _wrapped_bellman_ford(
+        csgraph,
+        directed=True,
+        indices=None,
+        return_predecessors=False,
+        unweighted=False,
+    ):
+        return _bpath_bellman_ford(
+            csgraph,
+            directed=directed,
+            indices=indices,
+            return_predecessors=return_predecessors,
+            unweighted=unweighted,
+            workers=workers,
+            cache=cache,
+        )
+
+    def _wrapped_floyd_warshall(
+        csgraph,
+        directed=True,
+        return_predecessors=False,
+        unweighted=False,
+        overwrite=False,
+    ):
+        return _bpath_floyd_warshall(
+            csgraph,
+            directed=directed,
+            return_predecessors=return_predecessors,
+            unweighted=unweighted,
+            overwrite=overwrite,
+            workers=workers,
+            cache=cache,
+        )
+
+    for fn, name, orig in (
+        (_wrapped_dijkstra, "dijkstra", _ORIG_SCIPY_DIJKSTRA),
+        (_wrapped_shortest_path, "shortest_path", _ORIG_SCIPY_SHORTEST_PATH),
+        (_wrapped_johnson, "johnson", _ORIG_SCIPY_JOHNSON),
+        (_wrapped_bellman_ford, "bellman_ford", _ORIG_SCIPY_BELLMAN_FORD),
+        (_wrapped_floyd_warshall, "floyd_warshall", _ORIG_SCIPY_FLOYD_WARSHALL),
+    ):
+        fn.__name__ = name
+        fn.__qualname__ = name
+        fn.__doc__ = orig.__doc__
 
     _csg.dijkstra = _wrapped_dijkstra
     _scipy_sp.dijkstra = _wrapped_dijkstra
@@ -117,7 +162,17 @@ def _apply_wrappers(workers: int, cache: bool) -> None:
     _scipy_sp.shortest_path = _wrapped_shortest_path
     _csg.johnson = _wrapped_johnson
     _scipy_sp.johnson = _wrapped_johnson
-    _sync_consumers(_wrapped_dijkstra, _wrapped_shortest_path, _wrapped_johnson)
+    _csg.bellman_ford = _wrapped_bellman_ford
+    _scipy_sp.bellman_ford = _wrapped_bellman_ford
+    _csg.floyd_warshall = _wrapped_floyd_warshall
+    _scipy_sp.floyd_warshall = _wrapped_floyd_warshall
+    _sync_consumers(
+        _wrapped_dijkstra,
+        _wrapped_shortest_path,
+        _wrapped_johnson,
+        _wrapped_bellman_ford,
+        _wrapped_floyd_warshall,
+    )
 
 
 def is_patched() -> bool:
@@ -127,7 +182,7 @@ def is_patched() -> bool:
 
 
 def patch_scipy(*, workers: int = 1, cache: bool = False) -> None:
-    """Route ``scipy.sparse.csgraph.{dijkstra, shortest_path, johnson}`` to ``bpath``."""
+    """Route ``scipy.sparse.csgraph`` shortest-path solvers to ``bpath``."""
     with _LOCK:
         _PATCH_STACK.append((workers, cache))
         _apply_wrappers(workers, cache)
@@ -151,7 +206,17 @@ def unpatch_scipy(*, force: bool = False) -> None:
             _scipy_sp.shortest_path = _ORIG_SCIPY_SHORTEST_PATH
             _csg.johnson = _ORIG_SCIPY_JOHNSON
             _scipy_sp.johnson = _ORIG_SCIPY_JOHNSON
-            _sync_consumers(_ORIG_SCIPY_DIJKSTRA, _ORIG_SCIPY_SHORTEST_PATH, _ORIG_SCIPY_JOHNSON)
+            _csg.bellman_ford = _ORIG_SCIPY_BELLMAN_FORD
+            _scipy_sp.bellman_ford = _ORIG_SCIPY_BELLMAN_FORD
+            _csg.floyd_warshall = _ORIG_SCIPY_FLOYD_WARSHALL
+            _scipy_sp.floyd_warshall = _ORIG_SCIPY_FLOYD_WARSHALL
+            _sync_consumers(
+                _ORIG_SCIPY_DIJKSTRA,
+                _ORIG_SCIPY_SHORTEST_PATH,
+                _ORIG_SCIPY_JOHNSON,
+                _ORIG_SCIPY_BELLMAN_FORD,
+                _ORIG_SCIPY_FLOYD_WARSHALL,
+            )
 
 
 @contextmanager

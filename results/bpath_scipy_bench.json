@@ -1,5 +1,5 @@
 {
-  "bpath_scipy_version": "0.2.0",
+  "bpath_scipy_version": "0.3.0",
   "detected_kernel": "avx512",
   "scipy_version": "1.18.1",
   "numpy_version": "2.5.5",
@@ -10,143 +10,171 @@
   "benchmarks": [
     {
       "workload": "SSSP 500k int grid (one-shot CSR)",
-      "scipy_ms": 103.1632,
-      "bpath_ms": 33.0696,
-      "speedup": 3.12,
+      "scipy_ms": 77.2186,
+      "bpath_ms": 43.7084,
+      "speedup": 1.77,
       "note": "includes CSR ingest"
     },
     {
       "workload": "SSSP 500k int grid (BPathCSGraph)",
-      "scipy_ms": 103.1632,
-      "bpath_ms": 24.2455,
-      "speedup": 4.25,
+      "scipy_ms": 77.2186,
+      "bpath_ms": 16.9825,
+      "speedup": 4.55,
       "note": "zero-copy amortized"
     },
     {
       "workload": "SSSP 500k float64 grid (BPathCSGraph)",
-      "scipy_ms": 94.6555,
-      "bpath_ms": 59.5226,
-      "speedup": 1.59,
+      "scipy_ms": 71.5259,
+      "bpath_ms": 46.1432,
+      "speedup": 1.55,
       "note": "radix16 / dial2"
     },
     {
       "workload": "SSSP 200k random m=1M float64",
-      "scipy_ms": 104.2889,
-      "bpath_ms": 29.3111,
-      "speedup": 3.56,
+      "scipy_ms": 62.2,
+      "bpath_ms": 23.4844,
+      "speedup": 2.65,
       "note": "BPathCSGraph"
     },
     {
       "workload": "Undirected symmetric SSSP (500k grid)",
-      "scipy_ms": 169.0236,
-      "bpath_ms": 40.9532,
-      "speedup": 4.13,
+      "scipy_ms": 127.1451,
+      "bpath_ms": 31.0595,
+      "speedup": 4.09,
       "note": "symmetric fast path"
     },
     {
       "workload": "Voronoi min_only=True 64 seeds (500k grid)",
-      "scipy_ms": 163.2648,
-      "bpath_ms": 36.0814,
-      "speedup": 4.52,
+      "scipy_ms": 115.3479,
+      "bpath_ms": 30.4443,
+      "speedup": 3.79,
       "note": "3-tuple dist+pred+src"
     },
     {
       "workload": "Isochrone limit=400 dense return (500k)",
-      "scipy_ms": 0.913,
-      "bpath_ms": 0.099,
-      "speedup": 9.22,
+      "scipy_ms": 0.8192,
+      "bpath_ms": 0.1397,
+      "speedup": 5.86,
       "note": "exact ndarray output"
     },
     {
       "workload": "Isochrone limit=400 sparse_dijkstra (500k)",
-      "scipy_ms": 0.913,
-      "bpath_ms": 0.0444,
-      "speedup": 20.56,
+      "scipy_ms": 0.8192,
+      "bpath_ms": 0.041,
+      "speedup": 19.98,
       "note": "returns csr_array"
     },
     {
       "workload": "Batch 16-source SSSP (1 thread)",
-      "scipy_ms": 1903.8182,
-      "bpath_ms": 307.4997,
-      "speedup": 6.19,
+      "scipy_ms": 1377.881,
+      "bpath_ms": 557.0853,
+      "speedup": 2.47,
       "note": "C99 solve_batch 1T"
     },
     {
       "workload": "Batch 16-source SSSP (8 threads)",
-      "scipy_ms": 1903.8182,
-      "bpath_ms": 57.3353,
-      "speedup": 33.2,
+      "scipy_ms": 1377.881,
+      "bpath_ms": 100.2868,
+      "speedup": 13.74,
       "note": "C99 pthreads work-stealing"
     },
     {
       "workload": "Johnson negative weights 32-src (20k, 1T)",
-      "scipy_ms": 4365.8793,
-      "bpath_ms": 36.1313,
-      "speedup": 120.83,
+      "scipy_ms": 5915.4092,
+      "bpath_ms": 39.3576,
+      "speedup": 150.3,
       "note": "~35% negative arcs"
     },
     {
       "workload": "Johnson negative weights 32-src (20k, 8T)",
-      "scipy_ms": 4365.8793,
-      "bpath_ms": 12.2437,
-      "speedup": 356.58,
+      "scipy_ms": 5915.4092,
+      "bpath_ms": 12.0806,
+      "speedup": 489.66,
       "note": "Bellman-Ford + C99 radix16"
     },
     {
       "workload": "Geodesic k-NN CSR (k=16, 32 src, 500k, 8T)",
-      "scipy_ms": 3031.8877,
-      "bpath_ms": 0.4038,
-      "speedup": 7508.69,
+      "scipy_ms": 3182.9436,
+      "bpath_ms": 0.4045,
+      "speedup": 7869.43,
       "note": "O(K*k) RAM vs dense"
     },
     {
-      "workload": "Exact graph_diameter (2.5k grid, 8T)",
-      "scipy_ms": 805.4413,
-      "bpath_ms": 35.0125,
-      "speedup": 23.0,
+      "workload": "Exact graph_diameter streaming (2.5k, 8T)",
+      "scipy_ms": 598.6554,
+      "bpath_ms": 29.4897,
+      "speedup": 20.3,
       "note": "constant O(chunk*N) RAM"
     },
     {
+      "workload": "Exact graph_diameter iFUB (2.5k, 8T)",
+      "scipy_ms": 598.6554,
+      "bpath_ms": 3.1407,
+      "speedup": 190.61,
+      "note": "triangle-inequality fringe prune"
+    },
+    {
+      "workload": "16x16 OD cost matrix (500k grid, 8T)",
+      "scipy_ms": 1241.1141,
+      "bpath_ms": 222.5909,
+      "speedup": 5.58,
+      "note": "BPATH_STOP_ALL_TARGETS"
+    },
+    {
       "workload": "Zero-preproc 50-hop P2P (500k grid)",
-      "scipy_ms": 119.1033,
-      "bpath_ms": 0.1397,
-      "speedup": 852.49,
+      "scipy_ms": 88.9337,
+      "bpath_ms": 0.0831,
+      "speedup": 1070.51,
       "note": "Dial2 u32 generational"
     },
     {
       "workload": "Bidirectional 50-hop P2P (500k grid)",
-      "scipy_ms": 119.1033,
-      "bpath_ms": 0.0499,
-      "speedup": 2389.09,
+      "scipy_ms": 88.9337,
+      "bpath_ms": 0.0434,
+      "speedup": 2049.59,
       "note": "bidirectional generational"
     },
     {
       "workload": "Full-diagonal P2P ALT(16) (500k grid)",
-      "scipy_ms": 105.5825,
-      "bpath_ms": 0.1261,
-      "speedup": 837.25,
+      "scipy_ms": 75.4944,
+      "bpath_ms": 0.2021,
+      "speedup": 373.57,
       "note": "vs SciPy SSSP"
     },
     {
       "workload": "Full-diagonal P2P Bi-ALT(16) (500k grid)",
-      "scipy_ms": 105.5825,
-      "bpath_ms": 0.1906,
-      "speedup": 553.87,
+      "scipy_ms": 75.4944,
+      "bpath_ms": 0.1599,
+      "speedup": 472.01,
       "note": "symmetric Bi-ALT"
     },
     {
       "workload": "Compact f32 8 B/arc SSSP (500k grid)",
-      "scipy_ms": 95.6976,
-      "bpath_ms": 41.5863,
-      "speedup": 2.3,
-      "note": "-47% CSR RAM"
+      "scipy_ms": 72.9174,
+      "bpath_ms": 30.3979,
+      "speedup": 2.4,
+      "note": "zero f64 CSR, -50% RAM"
+    },
+    {
+      "workload": "Compact f32 16-source batch (500k, 8T)",
+      "scipy_ms": 1291.9692,
+      "bpath_ms": 65.4612,
+      "speedup": 19.74,
+      "note": "8 B/arc multi-core"
     },
     {
       "workload": "scikit-learn Isomap (2k Swiss Roll, 8T)",
-      "scipy_ms": 863.2476,
-      "bpath_ms": 214.719,
-      "speedup": 4.02,
+      "scipy_ms": 815.6696,
+      "bpath_ms": 142.2142,
+      "speedup": 5.74,
       "note": "zero-config use_bpath()"
+    },
+    {
+      "workload": "LandmarkIsomap(48) (2k Swiss Roll, 8T)",
+      "scipy_ms": 815.6696,
+      "bpath_ms": 33.1921,
+      "speedup": 24.57,
+      "note": "O(N*L) sublinear MDS"
     }
   ]
 }

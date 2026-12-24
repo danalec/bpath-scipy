@@ -1,4 +1,4 @@
-"""Drop-in SciPy csgraph.{dijkstra, shortest_path, johnson}, k_nearest_csr, and P2P helpers."""
+"""Drop-in SciPy csgraph shortest-path solvers, OD cost matrices, and geodesic k-NN."""
 
 from __future__ import annotations
 
@@ -13,11 +13,19 @@ import scipy.sparse as sp
 from scipy.sparse.csgraph import NegativeCycleError
 from scipy.sparse.csgraph import _shortest_path as _scipy_sp
 
-from ._convert import BPathCSGraph, _compile_graph, _CompiledGraph, _normalize_to_csr
+from ._convert import (
+    _CONVERT_HOOKS,
+    BPathCSGraph,
+    _compile_graph,
+    _CompiledGraph,
+    _normalize_to_csr,
+)
 
 _ORIG_SCIPY_DIJKSTRA = _scipy_sp.dijkstra
 _ORIG_SCIPY_SHORTEST_PATH = _scipy_sp.shortest_path
 _ORIG_SCIPY_JOHNSON = _scipy_sp.johnson
+_ORIG_SCIPY_BELLMAN_FORD = _scipy_sp.bellman_ford
+_ORIG_SCIPY_FLOYD_WARSHALL = _scipy_sp.floyd_warshall
 _SCIPY_NO_PRED = np.int32(-9999)
 _TLS = threading.local()
 
@@ -48,6 +56,15 @@ def clear_workspace() -> None:
         del _TLS.ws
     if hasattr(_TLS, "cws"):
         del _TLS.cws
+
+
+def _reset_tls_ws() -> None:
+    ws = getattr(_TLS, "ws", None)
+    if ws is not None:
+        ws.reset()
+
+
+_CONVERT_HOOKS.append(_reset_tls_ws)
 
 
 def _u32_to_scipy_i32_inplace(buf_u32: np.ndarray) -> np.ndarray:
@@ -391,31 +408,150 @@ def dijkstra(
     )
 
 
-def _bellman_ford_potentials(u: np.ndarray, v: np.ndarray, w: np.ndarray, n: int) -> np.ndarray:
-    """Compute Johnson vertex potentials ``h`` or raise ``NegativeCycleError``."""
-    h = np.zeros(n, dtype=np.float64)
-    if n == 0 or w.size == 0:
-        return h
+def _extract_effective_arcs(
+    csr: sp.csr_matrix | sp.csr_array,
+    *,
+    directed: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n = int(csr.shape[0])
+    rows = np.repeat(np.arange(n, dtype=np.int32), np.diff(csr.indptr))
+    cols = np.asarray(csr.indices, dtype=np.int32)
+    vals = np.asarray(csr.data, dtype=np.float64)
 
-    active = np.ones(n, dtype=bool)
+    if not directed and rows.size > 0:
+        # Undirected SciPy convention: undirected weight on {u, v} is min(G[u, v], G[v, u]).
+        u_all = np.concatenate([rows, cols])
+        v_all = np.concatenate([cols, rows])
+        w_all = np.concatenate([vals, vals])
+        order = np.lexsort((w_all, v_all, u_all))
+        u_s, v_s, w_s = u_all[order], v_all[order], w_all[order]
+        first = np.empty(u_s.size, dtype=bool)
+        first[0] = True
+        first[1:] = (u_s[1:] != u_s[:-1]) | (v_s[1:] != v_s[:-1])
+        return u_s[first], v_s[first], w_s[first]
+    return rows, cols, vals
+
+
+def _has_parent_negative_cycle(
+    pred: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    w: np.ndarray,
+    n: int,
+) -> bool:
+    """Detect any negative cycle in ``pred`` in ``O(N log N)`` via pointer doubling."""
+    f = np.empty(n + 1, dtype=np.int32)
+    f[:n] = np.where(pred >= 0, pred, n)
+    f[n] = n
+    for _ in range(max(1, n.bit_length())):
+        f = f[f]
+    in_cycle = np.flatnonzero(f[:n] != n)
+    if in_cycle.size == 0:
+        return False
+
+    # Walk one witness cycle and verify strict negative total weight to avoid sub-ULP drift.
+    edge_min: dict[tuple[int, int], float] = {}
+    # Only index edges incident to vertices whose pointer-doubled image remained != n.
+    cyc_mask = f[:n] != n
+    rel = np.flatnonzero(cyc_mask[v])
+    for idx in rel.tolist():
+        key = (int(u[idx]), int(v[idx]))
+        wt = float(w[idx])
+        if key not in edge_min or wt < edge_min[key]:
+            edge_min[key] = wt
+
+    cur = int(in_cycle[0])
+    seen: dict[int, int] = {}
+    chain: list[int] = []
+    while cur not in seen and 0 <= cur < n:
+        seen[cur] = len(chain)
+        chain.append(cur)
+        cur = int(pred[cur])
+    if cur not in seen:
+        return False
+    loop = chain[seen[cur] :]
+    total = 0.0
+    # Note: pred[child] = parent corresponds to directed arc parent -> child.
+    for i in range(len(loop)):
+        child = loop[i]
+        parent = int(pred[child])
+        wt_edge = edge_min.get((parent, child))
+        if wt_edge is None:
+            return False
+        total += wt_edge
+    return total < -1e-12
+
+
+def _bellman_ford_potentials(
+    u: np.ndarray,
+    v: np.ndarray,
+    w: np.ndarray,
+    n: int,
+    *,
+    seeds: np.ndarray | None = None,
+    return_pred: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Compute Bellman-Ford potentials / distances or raise ``NegativeCycleError``."""
+    if n == 0:
+        empty_h = np.empty(0, dtype=np.float64)
+        return (empty_h, np.empty(0, dtype=np.int32)) if return_pred else empty_h
+
+    # Fast C99 hook when bpath-py v0.3+ exposes native Bellman-Ford potentials.
+    if seeds is None and not return_pred and hasattr(bpath_py, "bellman_ford_potentials"):
+        try:
+            return bpath_py.bellman_ford_potentials(n, u, v, w)
+        except ValueError as exc:
+            raise NegativeCycleError(str(exc)) from exc
+
+    if seeds is None and w.size > 0 and bool(np.any((u == v) & (w < 0.0))):
+        raise NegativeCycleError("Negative self-loop detected in graph")
+
+    if seeds is None:
+        h = np.zeros(n, dtype=np.float64)
+        active = np.ones(n, dtype=bool)
+    else:
+        h = np.full(n, np.inf, dtype=np.float64)
+        active = np.zeros(n, dtype=bool)
+        if seeds.size > 0:
+            h[seeds] = 0.0
+            active[seeds] = True
+
+    pred = np.full(n, _SCIPY_NO_PRED, dtype=np.int32)
+    if w.size == 0 or not bool(np.any(active)):
+        return (h, pred) if return_pred else h
+
     for step in range(n):
         edge_mask = active[u]
         if not bool(np.any(edge_mask)):
-            return h
+            return (h, pred) if return_pred else h
         u_act = u[edge_mask]
         v_act = v[edge_mask]
         cand = h[u_act] + w[edge_mask]
         next_h = h.copy()
         np.minimum.at(next_h, v_act, cand)
-        tol = 1e-13 * np.maximum(1.0, np.abs(h))
+        tol = 1e-13 * np.maximum(1.0, np.where(np.isfinite(h), np.abs(h), 1.0))
         improved = next_h < (h - tol)
         if not bool(np.any(improved)):
-            return h
+            return (h, pred) if return_pred else h
         if step == n - 1:
             raise NegativeCycleError("Negative cycle detected in graph")
+
+        # Update predecessor pointers consistently with minimum.at for Tarjan cycle checks.
+        imp_edges = cand < (h[v_act] - tol[v_act])
+        if bool(np.any(imp_edges)):
+            u_imp = u_act[imp_edges]
+            v_imp = v_act[imp_edges]
+            c_imp = cand[imp_edges]
+            desc = np.argsort(c_imp, kind="stable")[::-1]
+            pred[v_imp[desc]] = u_imp[desc]
+
         h = next_h
         active = improved
-    return h
+
+        if (step & 31) == 31 and _has_parent_negative_cycle(pred, u, v, w, n):
+            raise NegativeCycleError("Negative cycle detected in graph")
+
+    return (h, pred) if return_pred else h
 
 
 def johnson(
@@ -451,29 +587,18 @@ def johnson(
             workspace=workspace,
         )
 
-    csr, _ = _normalize_to_csr(csgraph, directed=directed, unweighted=False)
+    # In an undirected canonical CSR, any negative entry G[u, v] < 0 yields effective weight
+    # min(G[u, v], G[v, u]) < 0, forming an immediate 1-hop or 2-hop negative cycle u -> v -> u.
+    if not directed:
+        raise NegativeCycleError("Undirected graph with negative edge weight contains a 2-cycle")
+
+    csr, _ = _normalize_to_csr(csgraph, directed=True, unweighted=False)
     n = int(csr.shape[0])
     flat_idx, orig_shape, is_scalar = _normalize_indices(indices, n)
 
-    rows = np.repeat(np.arange(n, dtype=np.int32), np.diff(csr.indptr))
-    cols = np.asarray(csr.indices, dtype=np.int32)
-    vals = np.asarray(csr.data, dtype=np.float64)
-
-    if not directed and rows.size > 0:
-        # Undirected SciPy convention: undirected weight on {u, v} is min(G[u, v], G[v, u]).
-        u_all = np.concatenate([rows, cols])
-        v_all = np.concatenate([cols, rows])
-        w_all = np.concatenate([vals, vals])
-        order = np.lexsort((w_all, v_all, u_all))
-        u_s, v_s, w_s = u_all[order], v_all[order], w_all[order]
-        first = np.empty(u_s.size, dtype=bool)
-        first[0] = True
-        first[1:] = (u_s[1:] != u_s[:-1]) | (v_s[1:] != v_s[:-1])
-        u_eff, v_eff, w_eff = u_s[first], v_s[first], w_s[first]
-    else:
-        u_eff, v_eff, w_eff = rows, cols, vals
-
+    u_eff, v_eff, w_eff = _extract_effective_arcs(csr, directed=True)
     h = _bellman_ford_potentials(u_eff, v_eff, w_eff, n)
+    assert isinstance(h, np.ndarray)
 
     if flat_idx.size == 0:
         out_shape = (*orig_shape, n)
@@ -481,21 +606,12 @@ def johnson(
         return (dist, np.empty(out_shape, dtype=np.int32)) if return_predecessors else dist
 
     w_rew = np.maximum(0.0, w_eff + h[u_eff] - h[v_eff])
-    if directed:
-        bp_rew = bpath_py.CsrGraph.from_csr(
-            n,
-            np.ascontiguousarray(csr.indptr),
-            np.ascontiguousarray(csr.indices),
-            np.ascontiguousarray(w_rew, dtype=np.float64),
-        )
-    else:
-        bp_rew = bpath_py.CsrGraph.from_edges(
-            n,
-            np.ascontiguousarray(u_eff, dtype=np.uint32),
-            np.ascontiguousarray(v_eff, dtype=np.uint32),
-            np.ascontiguousarray(w_rew, dtype=np.float64),
-            directed=True,
-        )
+    bp_rew = bpath_py.CsrGraph.from_csr(
+        n,
+        np.ascontiguousarray(csr.indptr),
+        np.ascontiguousarray(csr.indices),
+        np.ascontiguousarray(w_rew, dtype=np.float64),
+    )
 
     num_src = int(flat_idx.size)
     dist_2d = np.empty((num_src, n), dtype=np.float64)
@@ -533,6 +649,173 @@ def johnson(
     return dist_out
 
 
+def bellman_ford(
+    csgraph,
+    directed: bool = True,
+    indices=None,
+    return_predecessors: bool = False,
+    unweighted: bool = False,
+    *,
+    workers: int = 1,
+    executor: str = "auto",
+    kernel: str = "auto",
+    workspace: bpath_py.Workspace | None = None,
+    cache: bool = False,
+):
+    """Drop-in replacement for ``scipy.sparse.csgraph.bellman_ford``.
+
+    Preserves SciPy's exact reachability semantics (unreachable negative cycles do
+    not raise ``NegativeCycleError`` when ``indices`` cannot reach them) while
+    accelerating non-negative graphs directly via ``bpath`` and multi-source signed
+    graphs via reachable-subgraph Johnson reweighting + C99 ``radix16``.
+    """
+    compiled = _compile_graph(csgraph, directed=directed, unweighted=unweighted, use_cache=cache)
+    if not compiled.has_negative:
+        return _dijkstra_compiled(
+            compiled,
+            indices=indices,
+            return_predecessors=return_predecessors,
+            limit_f=math.inf,
+            min_only=False,
+            workers=workers,
+            executor=executor,
+            kernel=kernel,
+            workspace=workspace,
+        )
+
+    if indices is None:
+        return johnson(
+            csgraph,
+            directed=directed,
+            indices=None,
+            return_predecessors=return_predecessors,
+            unweighted=unweighted,
+            workers=workers,
+            executor=executor,
+            kernel=kernel,
+            workspace=workspace,
+            cache=cache,
+        )
+
+    csr, _ = _normalize_to_csr(csgraph, directed=directed, unweighted=False)
+    n = int(csr.shape[0])
+    flat_idx, orig_shape, is_scalar = _normalize_indices(indices, n)
+    if flat_idx.size == 0:
+        out_shape = (*orig_shape, n)
+        dist = np.empty(out_shape, dtype=np.float64)
+        return (dist, np.empty(out_shape, dtype=np.int32)) if return_predecessors else dist
+
+    u_eff, v_eff, w_eff = _extract_effective_arcs(csr, directed=directed)
+    unique_seeds = np.unique(flat_idx)
+
+    # Single unique source: seeded Bellman-Ford gives the exact distances & predecessors directly.
+    if unique_seeds.size == 1:
+        bf_res = _bellman_ford_potentials(
+            u_eff, v_eff, w_eff, n, seeds=unique_seeds, return_pred=return_predecessors
+        )
+        if return_predecessors:
+            d_1d, pr_1d = bf_res  # type: ignore[misc]
+        else:
+            d_1d, pr_1d = bf_res, None  # type: ignore[assignment]
+
+        if is_scalar:
+            return (d_1d, pr_1d) if return_predecessors else d_1d
+
+        num_src = int(flat_idx.size)
+        dist_out = np.broadcast_to(d_1d, (num_src, n)).copy().reshape((*orig_shape, n))
+        if return_predecessors:
+            assert pr_1d is not None
+            pred_out = np.broadcast_to(pr_1d, (num_src, n)).copy().reshape((*orig_shape, n))
+            return dist_out, pred_out
+        return dist_out
+
+    # Multi-source subset: find reachable subgraph & finite potentials from unique_seeds,
+    # then run C99 multi-threaded bpath over the reweighted reachable subgraph.
+    h = _bellman_ford_potentials(u_eff, v_eff, w_eff, n, seeds=unique_seeds, return_pred=False)
+    assert isinstance(h, np.ndarray)
+    reach = np.isfinite(h)
+    keep = reach[u_eff]
+    u_sub = np.ascontiguousarray(u_eff[keep], dtype=np.uint32)
+    v_sub = np.ascontiguousarray(v_eff[keep], dtype=np.uint32)
+    h_safe = np.where(reach, h, 0.0)
+    w_rew = np.maximum(0.0, w_eff[keep] + h_safe[u_sub] - h_safe[v_sub])
+
+    bp_rew = bpath_py.CsrGraph.from_edges(
+        n,
+        u_sub,
+        v_sub,
+        np.ascontiguousarray(w_rew, dtype=np.float64),
+        directed=True,
+    )
+
+    num_src = int(flat_idx.size)
+    dist_2d = np.empty((num_src, n), dtype=np.float64)
+    pred_2d_u32 = np.empty((num_src, n), dtype=np.uint32) if return_predecessors else None
+    _solve_batch_dense(
+        bp_rew,
+        flat_idx,
+        limit_f=math.inf,
+        return_predecessors=return_predecessors,
+        workers=workers,
+        executor=executor,
+        kernel=kernel,
+        workspace=workspace,
+        d_out=dist_2d,
+        pr_out_u32=pred_2d_u32,
+    )
+
+    shift = h_safe[None, :] - h_safe[flat_idx][:, None]
+    finite = np.isfinite(dist_2d)
+    dist_2d[finite] += shift[finite]
+
+    out_shape = (*orig_shape, n)
+    dist_out = dist_2d.reshape(out_shape)
+    if return_predecessors:
+        assert pred_2d_u32 is not None
+        return dist_out, pred_2d_u32.view(np.int32).reshape(out_shape)
+    return dist_out
+
+
+def floyd_warshall(
+    csgraph,
+    directed: bool = True,
+    return_predecessors: bool = False,
+    unweighted: bool = False,
+    overwrite: bool = False,
+    *,
+    workers: int = -1,
+    executor: str = "auto",
+    kernel: str = "auto",
+    workspace: bpath_py.Workspace | None = None,
+    cache: bool = False,
+):
+    """Drop-in replacement for ``scipy.sparse.csgraph.floyd_warshall``.
+
+    Executes all-pairs shortest paths via multi-threaded C99 ``bpath`` / ``johnson``
+    (turning ``O(N^3)`` sparse workloads into ``O(N * (M + N))`` across CPU cores).
+    """
+    if overwrite and isinstance(csgraph, np.ndarray) and not np.ma.isMaskedArray(csgraph):
+        return _ORIG_SCIPY_FLOYD_WARSHALL(
+            csgraph,
+            directed=directed,
+            return_predecessors=return_predecessors,
+            unweighted=unweighted,
+            overwrite=True,
+        )
+    return johnson(
+        csgraph,
+        directed=directed,
+        indices=None,
+        return_predecessors=return_predecessors,
+        unweighted=unweighted,
+        workers=workers,
+        executor=executor,
+        kernel=kernel,
+        workspace=workspace,
+        cache=cache,
+    )
+
+
 def shortest_path(
     csgraph,
     method: str = "auto",
@@ -557,6 +840,34 @@ def shortest_path(
             indices=indices,
             return_predecessors=return_predecessors,
             unweighted=unweighted,
+            workers=workers,
+            executor=executor,
+            kernel=kernel,
+            workspace=workspace,
+            cache=cache,
+        )
+    if m == "BF":
+        return bellman_ford(
+            csgraph,
+            directed=directed,
+            indices=indices,
+            return_predecessors=return_predecessors,
+            unweighted=unweighted,
+            workers=workers,
+            executor=executor,
+            kernel=kernel,
+            workspace=workspace,
+            cache=cache,
+        )
+    if m == "FW":
+        if indices is not None:
+            raise ValueError("Cannot specify indices with method == 'FW'.")
+        return floyd_warshall(
+            csgraph,
+            directed=directed,
+            return_predecessors=return_predecessors,
+            unweighted=unweighted,
+            overwrite=overwrite,
             workers=workers,
             executor=executor,
             kernel=kernel,
@@ -611,6 +922,144 @@ def shortest_path(
         kernel=kernel,
         workspace=workspace,
     )
+
+
+def od_cost_matrix(
+    csgraph,
+    origins,
+    destinations,
+    *,
+    directed: bool = True,
+    unweighted: bool = False,
+    limit: float = np.inf,
+    landmarks: bpath_py.Landmarks | None = None,
+    workers: int = -1,
+    executor: str = "auto",
+    kernel: str = "auto",
+    cache: bool = False,
+) -> np.ndarray:
+    """Sublinear Origin-Destination shortest-path matrix of shape ``(|O|, |D|)``.
+
+    Uses target-set early stopping (``BPATH_STOP_ALL_TARGETS``) or ``Bi-ALT``
+    landmarks without allocating a dense ``(|O|, N)`` matrix.
+    """
+    limit_f = float(limit)
+    if limit_f < 0.0:
+        raise ValueError("limit must be >= 0")
+
+    compiled = _compile_graph(csgraph, directed=directed, unweighted=unweighted, use_cache=cache)
+    if compiled.has_negative:
+        raise ValueError("od_cost_matrix requires non-negative edge weights")
+
+    n = compiled.num_nodes
+    assert compiled.graph is not None
+    orig_u32, orig_shape, orig_scalar = _normalize_indices(origins, n)
+    dest_u32, dest_shape, dest_scalar = _normalize_indices(destinations, n)
+
+    num_o = int(orig_u32.size)
+    num_d = int(dest_u32.size)
+    out = np.full((num_o, num_d), np.inf, dtype=np.float64)
+    if num_o == 0 or num_d == 0:
+        return _reshape_od(out, orig_shape, orig_scalar, dest_shape, dest_scalar)
+
+    n_workers = (os.cpu_count() or 1) if workers < 0 else max(1, int(workers))
+
+    # Goal-directed Bi-ALT fast path for sparse pair tables when landmarks are supplied.
+    if landmarks is not None and not math.isfinite(limit_f) and num_d <= 8:
+        bg = (
+            csgraph
+            if isinstance(csgraph, BPathCSGraph)
+            and csgraph.directed == directed
+            and csgraph.unweighted == unweighted
+            else BPathCSGraph(csgraph, directed=directed, unweighted=unweighted)
+        )
+        bi = bg.bidirectional
+
+        def _alt_chunk(rows: np.ndarray) -> None:
+            local_ws = _get_ws(None)
+            for r in rows:
+                ri = int(r)
+                s = int(orig_u32[ri])
+                for cj in range(num_d):
+                    t = int(dest_u32[cj])
+                    res = bi.shortest_path_bidirectional_alt(
+                        landmarks, s, t, workspace=local_ws, as_numpy=True
+                    )
+                    if res is not None:
+                        out[ri, cj] = float(res[0])
+
+        actual_w = min(n_workers, num_o)
+        if actual_w <= 1:
+            _alt_chunk(np.arange(num_o))
+        else:
+            with ThreadPoolExecutor(max_workers=actual_w) as pool:
+                for fut in [
+                    pool.submit(_alt_chunk, ch)
+                    for ch in np.array_split(np.arange(num_o), actual_w)
+                    if ch.size > 0
+                ]:
+                    fut.result()
+        return _reshape_od(out, orig_shape, orig_scalar, dest_shape, dest_scalar)
+
+    uniq_dest, inv_dest = np.unique(dest_u32, return_inverse=True)
+    graph = compiled.graph
+
+    def _sparse_od_chunk(rows: np.ndarray) -> None:
+        local_ws = _get_ws(None)
+        for r in rows:
+            ri = int(r)
+            src = int(orig_u32[ri])
+            hits = graph.query_sparse(
+                [src],
+                budget=limit_f,
+                targets=uniq_dest,
+                stop_all=True,
+                executor=executor,
+                kernel=kernel,
+                workspace=local_ws,
+                as_numpy=True,
+            )
+            if hits.nodes.size > 0:
+                order = np.argsort(hits.nodes)
+                s_nodes = hits.nodes[order]
+                s_dists = hits.distances[order]
+                pos = np.searchsorted(s_nodes, uniq_dest)
+                in_bounds = pos < s_nodes.size
+                matched = np.zeros(uniq_dest.size, dtype=bool)
+                matched[in_bounds] = s_nodes[pos[in_bounds]] == uniq_dest[in_bounds]
+                uniq_vals = np.full(uniq_dest.size, np.inf, dtype=np.float64)
+                uniq_vals[matched] = s_dists[pos[matched]]
+                out[ri, :] = uniq_vals[inv_dest]
+
+    actual_w = min(n_workers, num_o)
+    if actual_w <= 1:
+        _sparse_od_chunk(np.arange(num_o))
+    else:
+        with ThreadPoolExecutor(max_workers=actual_w) as pool:
+            for fut in [
+                pool.submit(_sparse_od_chunk, ch)
+                for ch in np.array_split(np.arange(num_o), actual_w)
+                if ch.size > 0
+            ]:
+                fut.result()
+
+    return _reshape_od(out, orig_shape, orig_scalar, dest_shape, dest_scalar)
+
+
+def _reshape_od(
+    out_2d: np.ndarray,
+    orig_shape: tuple[int, ...],
+    orig_scalar: bool,
+    dest_shape: tuple[int, ...],
+    dest_scalar: bool,
+) -> np.ndarray | float:
+    if orig_scalar and dest_scalar:
+        return float(out_2d[0, 0])
+    if orig_scalar:
+        return out_2d[0].reshape(dest_shape)
+    if dest_scalar:
+        return out_2d[:, 0].reshape(orig_shape)
+    return out_2d.reshape((*orig_shape, *dest_shape))
 
 
 def _sparse_csr_batch(
