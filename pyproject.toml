@@ -1,0 +1,72 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bpath-scipy"
+version = "0.2.0"
+description = "Drop-in accelerated scipy.sparse.csgraph.{dijkstra, shortest_path, johnson} & scikit-learn Isomap backend powered by bpath (Dial2 + IEEE-754 Radix16 + runtime SIMD + C99 work-stealing batch + k-NN CSR + FIFO/turn routing)"
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Dan Alec Yamaguchi", email = "danalec@gmail.com" }]
+keywords = [
+    "scipy",
+    "csgraph",
+    "shortest-path",
+    "dijkstra",
+    "isochrone",
+    "voronoi",
+    "radix-heap",
+    "astar",
+    "alt",
+    "johnson",
+    "isomap",
+    "scikit-learn",
+    "sparse-matrix",
+    "csr",
+    "graph",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = [
+    "bpath-py>=0.2.0",
+    "numpy>=1.24",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.8"]
+
+[project.urls]
+Homepage = "https://github.com/danalec/bpath-scipy"
+Repository = "https://github.com/danalec/bpath-scipy"
+Engine = "https://github.com/danalec/bpath"
+Bindings = "https://github.com/danalec/bpath-py"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
