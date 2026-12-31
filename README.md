@@ -125,7 +125,7 @@ dist_f32 = bpath_scipy.compact_dijkstra(bg_f32, indices=[0, 42, 99], workers=-1)
 
 ## License
 
-Dual-licensed under **GNU AGPL-3.0-only** ([`LICENSE`](LICENSE)) for open-source use, or a **commercial license** for closed-source / proprietary / SaaS deployments (contact `danalec@gmail.com`).
+Dual-licensed under **GNU AGPL-3.0-only** ([`LICENSE`](LICENSE)) for open-source use, or a **commercial license** ([`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md)) for closed-source / proprietary / SaaS deployments (contact `danalec@gmail.com`).
 
 ## Star History
 
